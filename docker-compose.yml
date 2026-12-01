@@ -1,0 +1,61 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-mini_ai_gateway}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-mini_ai_gateway}
+      APP_NAME: ${APP_NAME:-Mini AI Gateway}
+      DEFAULT_USER_ID: ${DEFAULT_USER_ID:-default-user}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      PROVIDER_A_NAME: ${PROVIDER_A_NAME:-provider_a}
+      PROVIDER_A_BASE_URL: ${PROVIDER_A_BASE_URL:-https://openrouter.ai/api/v1}
+      PROVIDER_A_API_KEY: ${PROVIDER_A_API_KEY:-}
+      PROVIDER_A_PUBLIC_MODEL: ${PROVIDER_A_PUBLIC_MODEL:-gpt-mini}
+      PROVIDER_A_MODEL: ${PROVIDER_A_MODEL:-openrouter/free}
+      PROVIDER_B_NAME: ${PROVIDER_B_NAME:-provider_b}
+      PROVIDER_B_BASE_URL: ${PROVIDER_B_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+      PROVIDER_B_API_KEY: ${PROVIDER_B_API_KEY:-}
+      PROVIDER_B_PUBLIC_MODEL: ${PROVIDER_B_PUBLIC_MODEL:-claude-fast}
+      PROVIDER_B_MODEL: ${PROVIDER_B_MODEL:-gemini-2.5-flash}
+      PROVIDER_TIMEOUT_SECONDS: ${PROVIDER_TIMEOUT_SECONDS:-60}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

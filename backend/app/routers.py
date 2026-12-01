@@ -1,11 +1,11 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db
 from app.models import AIModel, ApiKey, UsageLog
-from app.provider import forward_to_provider
+from app.provider import ProviderRequestError, forward_to_provider
 from app.schemas import (
     APIKeyCreateRequest,
     APIKeyCreateResponse,
@@ -103,13 +103,14 @@ async def chat_completions(
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
-    if not authorization or not authorization.startswith("Bearer "):
+    scheme, separator, raw_key = (authorization or "").partition(" ")
+    if not separator or scheme.lower() != "bearer" or not raw_key.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing or invalid Authorization header",
         )
 
-    raw_key = authorization.replace("Bearer ", "").strip()
+    raw_key = raw_key.strip()
     key_hash = hash_api_key(raw_key)
 
     api_key_obj = db.scalar(select(ApiKey).where(ApiKey.key_hash == key_hash))
@@ -128,10 +129,14 @@ async def chat_completions(
             detail=f"Model '{payload.model}' not found or inactive",
         )
 
+    if payload.stream:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Streaming responses are not supported yet",
+        )
+
     messages_payload = [{"role": msg.role, "content": msg.content} for msg in payload.messages]
 
-    status_str = "SUCCESS"
-    elapsed_ms = 0.0
     prompt_tokens = None
     completion_tokens = None
     total_tokens = None
@@ -143,7 +148,7 @@ async def chat_completions(
             messages=messages_payload,
             temperature=payload.temperature,
         )
-    except HTTPException as exc:
+    except ProviderRequestError as exc:
         usage_log = UsageLog(
             user_id=api_key_obj.user_id,
             api_key_id=api_key_obj.id,
@@ -153,11 +158,11 @@ async def chat_completions(
             output_tokens=None,
             total_tokens=None,
             request_status="PROVIDER_ERROR",
-            response_time_ms=elapsed_ms,
+            response_time_ms=exc.elapsed_ms,
         )
         db.add(usage_log)
         db.commit()
-        raise exc
+        raise
 
     usage_log = UsageLog(
         user_id=api_key_obj.user_id,
@@ -167,10 +172,55 @@ async def chat_completions(
         input_tokens=prompt_tokens,
         output_tokens=completion_tokens,
         total_tokens=total_tokens,
-        request_status=status_str,
+        request_status="SUCCESS",
         response_time_ms=elapsed_ms,
     )
     db.add(usage_log)
     db.commit()
 
     return provider_response
+
+
+@router.get("/usage", response_model=list[dict])
+def list_usage_logs(db: Session = Depends(get_db)):
+    logs = db.scalars(select(UsageLog).order_by(UsageLog.created_at.desc())).all()
+    return [
+        {
+            "id": l.id,
+            "user_id": l.user_id,
+            "api_key_id": l.api_key_id,
+            "requested_model": l.requested_model,
+            "provider": l.provider,
+            "input_tokens": l.input_tokens,
+            "output_tokens": l.output_tokens,
+            "total_tokens": l.total_tokens,
+            "request_status": l.request_status,
+            "response_time_ms": round(l.response_time_ms, 2),
+            "created_at": l.created_at.isoformat(),
+        }
+        for l in logs
+    ]
+
+
+@router.get("/dashboard/stats")
+def get_dashboard_stats(db: Session = Depends(get_db)):
+    total_requests = db.scalar(select(func.count(UsageLog.id))) or 0
+    total_tokens_used = db.scalar(select(func.sum(UsageLog.total_tokens))) or 0
+    active_api_keys_count = db.scalar(select(func.count(ApiKey.id)).where(ApiKey.is_active == True)) or 0
+
+    model_counts = db.execute(
+        select(UsageLog.requested_model, func.count(UsageLog.id).label("cnt"))
+        .group_by(UsageLog.requested_model)
+        .order_by(func.count(UsageLog.id).desc())
+    ).all()
+
+    frequently_used_models = [
+        {"model": row[0], "count": row[1]} for row in model_counts
+    ]
+
+    return {
+        "total_requests": total_requests,
+        "total_tokens_used": int(total_tokens_used),
+        "active_api_keys_count": active_api_keys_count,
+        "frequently_used_models": frequently_used_models,
+    }

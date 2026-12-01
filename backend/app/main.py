@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine
@@ -26,6 +28,28 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(HTTPException)
+async def openai_error_response(_: Request, exc: HTTPException) -> JSONResponse:
+    error_types = {
+        401: "authentication_error",
+        404: "not_found_error",
+        501: "not_implemented_error",
+    }
+    error_type = error_types.get(exc.status_code, "gateway_error")
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "message": str(exc.detail),
+                "type": error_type,
+                "code": exc.status_code,
+            }
+        },
+        headers=exc.headers,
+    )
+
 
 app.add_middleware(
     CORSMiddleware,

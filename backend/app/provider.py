@@ -1,9 +1,23 @@
 import time
+
 import httpx
 from fastapi import HTTPException
+
 from app.config import get_settings
 
 settings = get_settings()
+
+
+class ProviderRequestError(HTTPException):
+    def __init__(self, message: str, elapsed_ms: float) -> None:
+        super().__init__(status_code=502, detail=message)
+        self.elapsed_ms = elapsed_ms
+
+
+def _token_count(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
 
 
 async def forward_to_provider(
@@ -11,12 +25,13 @@ async def forward_to_provider(
     provider_model: str,
     messages: list[dict],
     temperature: float = 0.7,
-) -> tuple[dict, float, int, int, int]:
+) -> tuple[dict, float, int | None, int | None, int | None]:
     """
     Forward request to the corresponding AI provider using OpenAI-compatible API.
     Returns: (provider_json_response, response_time_ms, prompt_tokens, completion_tokens, total_tokens)
     """
-    # Determine base url and api key based on provider name
+    start_time = time.perf_counter()
+
     if provider_name == settings.provider_a_name:
         base_url = settings.provider_a_base_url.rstrip("/")
         api_key = settings.provider_a_api_key
@@ -24,12 +39,15 @@ async def forward_to_provider(
         base_url = settings.provider_b_base_url.rstrip("/")
         api_key = settings.provider_b_api_key
     else:
-        raise HTTPException(status_code=500, detail=f"Unknown provider configured: {provider_name}")
+        raise ProviderRequestError(
+            f"Unknown provider configured: {provider_name}",
+            (time.perf_counter() - start_time) * 1000,
+        )
 
     if not api_key:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Provider '{provider_name}' API key is not configured on the Gateway server.",
+        raise ProviderRequestError(
+            f"Provider '{provider_name}' API key is not configured on the Gateway server.",
+            (time.perf_counter() - start_time) * 1000,
         )
 
     endpoint = f"{base_url}/chat/completions"
@@ -44,31 +62,43 @@ async def forward_to_provider(
         "stream": False,
     }
 
-    start_time = time.perf_counter()
     async with httpx.AsyncClient(timeout=settings.provider_timeout_seconds) as client:
         try:
             response = await client.post(endpoint, json=payload, headers=headers)
-        except httpx.RequestError as exc:
+        except httpx.RequestError:
             elapsed_ms = (time.perf_counter() - start_time) * 1000
-            raise HTTPException(
-                status_code=502,
-                detail=f"Failed to connect to provider '{provider_name}': {str(exc)}",
+            raise ProviderRequestError(
+                f"Failed to connect to provider '{provider_name}'.",
+                elapsed_ms,
             )
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000
 
-    if response.status_code != 200:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Provider error ({response.status_code}): {response.text}",
+    if not response.is_success:
+        raise ProviderRequestError(
+            f"Provider '{provider_name}' returned HTTP {response.status_code}.",
+            elapsed_ms,
         )
 
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        raise ProviderRequestError(
+            f"Provider '{provider_name}' returned an invalid JSON response.",
+            elapsed_ms,
+        ) from None
 
-    # Extract actual token usage from provider response
+    if not isinstance(data, dict):
+        raise ProviderRequestError(
+            f"Provider '{provider_name}' returned an invalid response.",
+            elapsed_ms,
+        )
+
     usage = data.get("usage", {})
-    prompt_tokens = usage.get("prompt_tokens")
-    completion_tokens = usage.get("completion_tokens")
-    total_tokens = usage.get("total_tokens")
+    if not isinstance(usage, dict):
+        usage = {}
+    prompt_tokens = _token_count(usage.get("prompt_tokens"))
+    completion_tokens = _token_count(usage.get("completion_tokens"))
+    total_tokens = _token_count(usage.get("total_tokens"))
 
     return data, elapsed_ms, prompt_tokens, completion_tokens, total_tokens
